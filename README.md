@@ -74,6 +74,26 @@ cd front-end         && npm run dev                                 # UI
 | `completed`    | Terminal. Passed validation, or a human corrected it.        |
 | `failed`       | Terminal. Something threw. Retryable from the UI.            |
 
+### When something goes wrong
+
+Failures are handled by whose fault they are (`extraction-worker/errors.py`):
+
+| Category            | Example                              | What happens                                                   |
+| ------------------- | ------------------------------------ | -------------------------------------------------------------- |
+| model unavailable   | Ollama not running, model not pulled | Document stays queued; worker pauses and re-checks with backoff |
+| `transient`         | timeout, Ollama 5xx                  | Retried automatically (15s, 30s, 60s…), then `failed`          |
+| `bad_input`         | file isn't a readable PDF            | `failed` immediately                                           |
+| `model_output`      | model replied with prose, not JSON   | `failed` immediately                                           |
+| `unknown`           | anything else (likely a bug)         | `failed` immediately                                           |
+
+The reason and category are stored on the document (`error`, `error_kind`)
+and shown in the UI. A manual Retry resets the automatic-retry budget.
+`GET /health` reports whether the worker is alive and can reach the model;
+the UI shows a banner when it can't.
+
+Tunables (worker env): `MAX_TRANSIENT_RETRIES` (default 3),
+`RETRY_BASE_SECONDS` (15), `LLM_TIMEOUT_SECONDS` (300).
+
 `raw_text != NULL` means text extraction succeeded — there's deliberately no
 separate `text_extracted` status, because a status the stale sweeper doesn't
 watch is a status a document can get orphaned in.

@@ -409,8 +409,65 @@ button.primary:disabled {
   color: var(--text-muted);
 }
 
+.queue-failure {
+  margin: 0.25rem 0.75rem 0;
+}
+
+.queue-error {
+  margin: 0;
+  color: #b91c1c;
+  font-size: 0.75rem;
+  /* Two lines max in the list; the full message is in the tooltip and
+     in the detail pane. */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.queue-retrying {
+  margin: 0.25rem 0.75rem 0;
+  color: #a16207;
+  font-size: 0.75rem;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.pipeline-status {
+  margin-top: 0.75rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid #fde68a;
+  border-radius: 6px;
+  background: #fffbeb;
+  color: #78350f;
+  font-size: 0.8125rem;
+}
+
+.pipeline-status p {
+  margin: 0.25rem 0 0;
+  overflow-wrap: anywhere;
+}
+
+.failure-banner {
+  margin-bottom: 1rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid #fecaca;
+  border-radius: 6px;
+  background: #fef2f2;
+  color: #7f1d1d;
+}
+
+.failure-banner p {
+  margin: 0.25rem 0 0;
+  overflow-wrap: anywhere;
+}
+
 .retry-link {
-  margin: 0.25rem 0 0 0.75rem;
+  margin: 0.25rem 0 0;
   padding: 0;
   border: 0;
   background: none;

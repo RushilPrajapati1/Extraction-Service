@@ -8,10 +8,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchAllDocuments,
+  fetchHealth,
   fetchReviewQueue,
   isTerminal,
   retryDocument,
   type DocumentSummary,
+  type Health,
 } from "./api";
 import { ReviewPane } from "./ReviewPane";
 import { Uploader } from "./Uploader";
@@ -23,6 +25,43 @@ type Tab = "documents" | "deliveries";
 
 /** How often to re-poll while something is still in flight. */
 const POLL_MS = 2000;
+
+/** How often to re-check whether the worker and model are up. */
+const HEALTH_POLL_MS = 10_000;
+
+/** "in 25 s", "in 3 min" -- for a retry that hasn't happened yet. */
+function timeUntil(iso: string): string {
+  const seconds = Math.round((new Date(iso).getTime() - Date.now()) / 1000);
+  if (seconds <= 0) return "shortly";
+  if (seconds < 60) return `in ${seconds} s`;
+  return `in ${Math.ceil(seconds / 60)} min`;
+}
+
+/**
+ * Says so when the pipeline can't make progress, so nobody uploads into
+ * a dead queue and wonders why nothing happens. Silent when all is well.
+ */
+function PipelineStatus({ health }: { health: Health | null }) {
+  if (!health) return null;
+  if (!health.worker.alive) {
+    return (
+      <div className="pipeline-status" role="status">
+        <strong>Worker isn't running</strong>
+        <p>Uploads will wait in the queue until it starts.</p>
+      </div>
+    );
+  }
+  if (health.model.available === false) {
+    return (
+      <div className="pipeline-status" role="status">
+        <strong>Model offline</strong>
+        <p>{health.model.message}</p>
+        <p>Documents will wait in the queue and continue automatically once it's back.</p>
+      </div>
+    );
+  }
+  return null;
+}
 
 /** "just now", "4 min ago", "2 h ago" -- exact time is in the tooltip. */
 function relativeTime(iso: string): string {
@@ -44,6 +83,7 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [health, setHealth] = useState<Health | null>(null);
 
   // Held in a ref so the polling effect can read the current filter
   // without tearing down and recreating the interval on every change.
@@ -81,6 +121,23 @@ export default function App() {
     return () => clearInterval(timer);
   }, [hasInFlight, tab, loadQueue]);
 
+  // Health is polled regardless of queue state: an outage matters most
+  // when the queue is empty and someone is about to upload.
+  useEffect(() => {
+    let cancelled = false;
+    const check = () =>
+      fetchHealth()
+        .then((h) => !cancelled && setHealth(h))
+        // API down is already reported by the queue's own error message.
+        .catch(() => !cancelled && setHealth(null));
+    void check();
+    const timer = setInterval(check, HEALTH_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, []);
+
   async function handleRetry(id: string) {
     try {
       await retryDocument(id);
@@ -116,6 +173,8 @@ export default function App() {
               Needs review{reviewCount > 0 && filter === "all" ? ` (${reviewCount})` : ""}
             </button>
           </div>
+
+          <PipelineStatus health={health} />
 
           {inFlightCount > 0 && (
             <p className="processing-note">
@@ -155,10 +214,23 @@ export default function App() {
                   </span>
                 </span>
               </button>
+              {doc.status === "uploaded" && doc.next_attempt_at && doc.error && (
+                <p className="queue-retrying" title={doc.error}>
+                  Attempt {doc.retry_count} failed, retrying {timeUntil(doc.next_attempt_at)}:{" "}
+                  {doc.error}
+                </p>
+              )}
               {doc.status === "failed" && (
-                <button className="retry-link" onClick={() => void handleRetry(doc.id)}>
-                  Retry
-                </button>
+                <div className="queue-failure">
+                  {doc.error && (
+                    <p className="queue-error" title={doc.error}>
+                      {doc.error}
+                    </p>
+                  )}
+                  <button className="retry-link" onClick={() => void handleRetry(doc.id)}>
+                    Retry
+                  </button>
+                </div>
               )}
             </li>
           ))}

@@ -13,6 +13,7 @@ import {
   fetchDocument,
   submitReview,
   type DocumentDetail,
+  type ErrorKind,
   type InvoiceData,
 } from "./api";
 
@@ -64,6 +65,18 @@ function toInvoiceData(form: FormState, original: InvoiceData | null): InvoiceDa
 
   return result;
 }
+
+/** What to do about a failure, by category (see extraction-worker/errors.py). */
+const FAILURE_HINTS: Record<ErrorKind, string> = {
+  transient:
+    "The model kept timing out or erroring, and the automatic retries ran out. Check that Ollama is healthy, then Retry.",
+  bad_input:
+    "The PDF itself couldn't be read, so retrying the same file won't help. Re-export it or upload a different copy.",
+  model_output:
+    "The model answered, but not with usable JSON. A Retry often works; if it keeps happening, the prompt or model needs attention.",
+  unknown:
+    "An unexpected error, most likely a bug in the pipeline. The worker log has the full traceback.",
+};
 
 /** Colour-code the model's per-field confidence so low scores stand out. */
 function confidenceColor(score: number | undefined): string {
@@ -175,6 +188,20 @@ export function ReviewPane({ documentId, onReviewed }: Props) {
             )}
           </p>
         </header>
+
+        {doc.status === "failed" && (
+          <div className="failure-banner" role="alert">
+            <strong>Processing failed</strong>
+            <p>{doc.error ?? "No reason was recorded for this failure."}</p>
+            <p className="hint">
+              {doc.error_kind
+                ? FAILURE_HINTS[doc.error_kind]
+                : doc.raw_text
+                  ? "Text was extracted from the PDF, so the failure happened at the model or validation step. Fix the cause, then Retry."
+                  : "No text was extracted, so the failure happened while reading the PDF. Fix the cause, then Retry."}
+            </p>
+          </div>
+        )}
 
         {FIELDS.map((field) => {
           const score = fieldConfidence[field.key];

@@ -13,10 +13,25 @@ that grades its own output.
 """
 
 import json
+import os
 
+import httpx  # installed with ollama; its exceptions are what a timeout raises
 import ollama
 
+from errors import ModelOutputError, ModelUnavailableError, TransientError
+
 MODEL = "mistral"
+
+# A hung model shouldn't hold a document in 'processing' forever. Generous,
+# because a cold start (loading the model into memory) on a laptop can take
+# a while; a timeout is treated as transient and retried.
+LLM_TIMEOUT_SECONDS = float(os.environ.get("LLM_TIMEOUT_SECONDS", "300"))
+
+# Reads OLLAMA_HOST from the environment, same as the module-level helpers.
+_client = ollama.Client(timeout=LLM_TIMEOUT_SECONDS)
+
+_NOT_RUNNING = "Can't reach Ollama. Start it (open the Ollama app, or run `ollama serve`)."
+_NOT_PULLED = f"Model '{MODEL}' isn't installed in Ollama. Run: ollama pull {MODEL}"
 
 # One doc type for now (invoices), per the build plan's risk-first order:
 # prove extraction quality on a single doc type before generalizing.
@@ -87,20 +102,41 @@ SYSTEM_PROMPT = (
 )
 
 
-def extract_invoice(raw_text: str, retries: int = 1) -> dict:
-    """
-    Send raw invoice text to the local Ollama model and get back structured
-    JSON matching INVOICE_SCHEMA.
+def _has_model(names: list[str]) -> bool:
+    """'mistral' matches 'mistral:latest'; an explicit tag must match exactly."""
+    if ":" in MODEL:
+        return MODEL in names
+    return any(name.split(":")[0] == MODEL for name in names)
 
-    Open models are less reliable than hosted structured-output APIs at
-    actually respecting the schema, so this retries once on a parse failure
-    before giving up. Raises json.JSONDecodeError if all attempts fail --
-    the caller decides how to handle that (e.g. mark the document "failed").
-    """
-    last_error: Exception | None = None
 
-    for attempt in range(retries + 1):
-        response = ollama.chat(
+def check_model() -> tuple[bool, str | None]:
+    """
+    Is the model ready to take requests? Returns (available, reason).
+
+    Used by the worker to decide whether to claim work at all, and
+    reported through the API's /health so the UI can say "model offline"
+    before anyone uploads into a dead pipeline.
+    """
+    try:
+        listing = _client.list()
+    except (ConnectionError, httpx.TransportError):
+        return False, _NOT_RUNNING
+    except ollama.ResponseError as e:
+        return False, f"Ollama returned {e.status_code}: {e.error}"
+
+    names = [m.model for m in listing.models if m.model]
+    if not _has_model(names):
+        return False, _NOT_PULLED
+    return True, None
+
+
+def _chat(raw_text: str) -> str:
+    """
+    One model call, with the client's exceptions translated into the
+    pipeline's failure categories (see errors.py).
+    """
+    try:
+        response = _client.chat(
             model=MODEL,
             format=INVOICE_SCHEMA,
             messages=[
@@ -108,7 +144,47 @@ def extract_invoice(raw_text: str, retries: int = 1) -> dict:
                 {"role": "user", "content": raw_text},
             ],
         )
-        content = response["message"]["content"]
+    except (ConnectionError, httpx.ConnectError) as e:
+        # Ollama simply isn't running. Newer ollama clients turn a refused
+        # connection into a builtin ConnectionError; the pinned 0.4.x lets
+        # httpx.ConnectError through. Must come before TransportError
+        # below, which ConnectError is a subclass of.
+        raise ModelUnavailableError(_NOT_RUNNING) from e
+    except ollama.ResponseError as e:
+        if e.status_code == 404:
+            raise ModelUnavailableError(_NOT_PULLED) from e
+        if e.status_code == 429 or e.status_code >= 500:
+            raise TransientError(f"Ollama returned {e.status_code}: {e.error}") from e
+        # Any other 4xx means we sent a bad request: a bug, not bad luck.
+        raise
+    except httpx.TimeoutException as e:
+        raise TransientError(
+            f"Ollama didn't respond within {LLM_TIMEOUT_SECONDS:.0f}s"
+        ) from e
+    except httpx.TransportError as e:
+        # Connection dropped mid-request (e.g. Ollama restarted).
+        raise TransientError(f"Lost connection to Ollama: {e}") from e
+
+    return response["message"]["content"]
+
+
+def extract_invoice(raw_text: str, retries: int = 1) -> dict:
+    """
+    Send raw invoice text to the local Ollama model and get back structured
+    JSON matching INVOICE_SCHEMA.
+
+    Open models are less reliable than hosted structured-output APIs at
+    actually respecting the schema, so this retries once on a parse failure
+    before giving up.
+
+    Raises ModelOutputError if no attempt parses, and lets
+    ModelUnavailableError / TransientError from the call itself through
+    for the worker to handle (see errors.py).
+    """
+    last_error: json.JSONDecodeError | None = None
+
+    for attempt in range(retries + 1):
+        content = _chat(raw_text)
 
         try:
             return json.loads(content)
@@ -116,4 +192,6 @@ def extract_invoice(raw_text: str, retries: int = 1) -> dict:
             last_error = e
             continue
 
-    raise last_error
+    raise ModelOutputError(
+        f"The model didn't return valid JSON ({retries + 1} attempts): {last_error}"
+    )

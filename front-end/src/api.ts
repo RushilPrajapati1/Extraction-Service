@@ -16,6 +16,9 @@ export function isTerminal(status: string): boolean {
   return (TERMINAL_STATUSES as readonly string[]).includes(status);
 }
 
+/** Failure categories -- see extraction-worker/errors.py. */
+export type ErrorKind = "transient" | "bad_input" | "model_output" | "unknown";
+
 /** Row shape returned by GET /documents (the list view -- no heavy fields). */
 export interface DocumentSummary {
   id: string;
@@ -25,6 +28,16 @@ export interface DocumentSummary {
   confidence: number | null;
   needs_review: number | null;
   reviewed_at: string | null;
+  /**
+   * Why the last run failed. Set while status is 'failed', or while
+   * 'uploaded' and waiting out a retry backoff.
+   */
+  error: string | null;
+  error_kind: ErrorKind | null;
+  /** Automatic retries used after transient failures. */
+  retry_count: number;
+  /** When a document waiting to retry becomes eligible again. */
+  next_attempt_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -77,6 +90,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(`${response.status}: ${detail}`);
   }
   return response.json() as Promise<T>;
+}
+
+export interface Health {
+  api: "ok";
+  worker: { alive: boolean; last_seen: string | null };
+  /** available is null when the worker isn't running to report on it. */
+  model: { available: boolean | null; message: string | null; checked_at: string | null };
+}
+
+/** Whether the pipeline can make progress right now (GET /health). */
+export function fetchHealth(): Promise<Health> {
+  return request("/health");
 }
 
 /** Documents awaiting human review, newest first. */

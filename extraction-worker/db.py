@@ -7,8 +7,10 @@ Once you're comfortable with what's happening here, swapping in
 SQLAlchemy (or Postgres later, per the build plan) will make a lot more
 sense because you'll know what it's doing *for* you.
 
-One table: `documents`. One row per uploaded file, tracking it through
-the ingestion pipeline.
+Two tables: `documents`, one row per uploaded file, tracking it through
+the ingestion pipeline; and `worker_status`, a single row the worker
+keeps current so the API can report whether the pipeline is actually
+able to make progress (see set_model_status).
 
     id             TEXT PRIMARY KEY  -- uuid4, generated at upload time
     filename       TEXT              -- original filename from the client
@@ -31,6 +33,15 @@ the ingestion pipeline.
                                      --   Kept separate from extracted_data on purpose: the
                                      --   diff between them is the signal for tuning prompts.
     reviewed_at    TEXT              -- nullable; ISO 8601, when a human submitted corrections
+    error          TEXT              -- nullable; why the last run failed. Set while status
+                                     --   is 'failed', or while 'uploaded' and waiting to
+                                     --   retry; any other status change clears it.
+    error_kind     TEXT              -- nullable; category of that failure (see errors.py):
+                                     --   'transient' | 'bad_input' | 'model_output' | 'unknown'
+    retry_count    INTEGER           -- automatic retries used after transient failures.
+                                     --   Reset by a manual retry.
+    next_attempt_at TEXT             -- nullable; ISO 8601. A queued document isn't claimed
+                                     --   before this time (retry backoff).
     created_at     TEXT              -- ISO 8601 timestamp
     updated_at     TEXT              -- ISO 8601 timestamp
 """
@@ -98,8 +109,39 @@ def init_db() -> None:
                 needs_review INTEGER,
                 reviewed_data TEXT,
                 reviewed_at TEXT,
+                error TEXT,
+                error_kind TEXT,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT,
                 created_at TEXT,
                 updated_at TEXT
+            )
+            """
+        )
+
+        # CREATE TABLE IF NOT EXISTS won't add columns to a database
+        # created before they existed, so add any that are missing.
+        added_later = {
+            "error": "TEXT",
+            "error_kind": "TEXT",
+            "retry_count": "INTEGER NOT NULL DEFAULT 0",
+            "next_attempt_at": "TEXT",
+        }
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
+        for column, ddl in added_later.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE documents ADD COLUMN {column} {ddl}")
+
+        # Single row (id is pinned to 1). One worker per database is the
+        # supported setup; with several, this reflects whichever wrote last.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS worker_status (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                model_available INTEGER,
+                model_message TEXT,
+                checked_at TEXT,
+                heartbeat_at TEXT
             )
             """
         )
@@ -141,10 +183,20 @@ def insert_document(
         )
 
 
-def update_document_status(id: str, status: str, raw_text: str | None = None) -> None:
+def update_document_status(
+    id: str,
+    status: str,
+    raw_text: str | None = None,
+    error: str | None = None,
+    error_kind: str | None = None,
+) -> None:
     """
     Update a row's status (and optionally raw_text) as it moves through
     the pipeline. Also bumps updated_at.
+
+    error and error_kind are always written: pass them when marking a
+    document "failed", and every other transition clears them, so a stale
+    failure message never sits next to a healthy status.
 
     raw_text is only written when the caller actually supplies it. A
     status-only update (e.g. marking a document "failed") must not wipe
@@ -154,8 +206,8 @@ def update_document_status(id: str, status: str, raw_text: str | None = None) ->
     Note the f-string here builds the *column list*, never a value --
     every user-supplied value still goes through a ? placeholder.
     """
-    sets = ["status = ?", "updated_at = ?"]
-    values = [status, datetime.now(timezone.utc).isoformat()]
+    sets = ["status = ?", "updated_at = ?", "error = ?", "error_kind = ?"]
+    values = [status, datetime.now(timezone.utc).isoformat(), error, error_kind]
 
     if raw_text is not None:
         sets.append("raw_text = ?")
@@ -192,7 +244,8 @@ def update_document_extraction(
         conn.execute(
             """
             UPDATE documents
-            SET status = ?, extracted_data = ?, confidence = ?, needs_review = ?, updated_at = ?
+            SET status = ?, extracted_data = ?, confidence = ?, needs_review = ?, updated_at = ?,
+                error = NULL, error_kind = NULL, next_attempt_at = NULL
             WHERE id = ?
             """,
             (
@@ -220,7 +273,12 @@ def claim_next_document() -> sqlite3.Row | None:
     This is the whole queue. The `status` column *is* the work list --
     no broker, no separate queue table. Swapping in Pub/Sub later changes
     where job IDs come from, not the shape of the worker.
+
+    A document waiting out a retry backoff (next_attempt_at in the
+    future) is skipped, so it doesn't block the documents behind it.
+    Timestamps are all UTC isoformat(), so string comparison is time order.
     """
+    now = datetime.now(timezone.utc).isoformat()
     with transaction() as conn:
         cursor = conn.execute(
             """
@@ -229,14 +287,59 @@ def claim_next_document() -> sqlite3.Row | None:
             WHERE id = (
                 SELECT id FROM documents
                 WHERE status = 'uploaded'
+                  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
                 ORDER BY created_at
                 LIMIT 1
             )
             RETURNING *
             """,
-            (datetime.now(timezone.utc).isoformat(),),
+            (now, now),
         )
         return cursor.fetchone()
+
+
+def schedule_retry(id: str, error: str, error_kind: str, delay_seconds: float) -> None:
+    """
+    Put a document back in the queue after a transient failure, to be
+    picked up no sooner than delay_seconds from now.
+
+    Uses up one automatic retry. The error stays on the record while it
+    waits, so the UI can show why it's waiting.
+    """
+    now = datetime.now(timezone.utc)
+    with transaction() as conn:
+        conn.execute(
+            """
+            UPDATE documents
+            SET status = 'uploaded', retry_count = retry_count + 1, next_attempt_at = ?,
+                error = ?, error_kind = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                (now + timedelta(seconds=delay_seconds)).isoformat(),
+                error,
+                error_kind,
+                now.isoformat(),
+                id,
+            ),
+        )
+
+
+def requeue_document(id: str) -> None:
+    """
+    Manual retry: back to the front of the line with a fresh retry
+    budget. A person asking for a retry has presumably fixed something.
+    """
+    with transaction() as conn:
+        conn.execute(
+            """
+            UPDATE documents
+            SET status = 'uploaded', retry_count = 0, next_attempt_at = NULL,
+                error = NULL, error_kind = NULL, updated_at = ?
+            WHERE id = ?
+            """,
+            (datetime.now(timezone.utc).isoformat(), id),
+        )
 
 
 def reset_stale_processing(older_than_minutes: int = 15) -> int:
@@ -277,7 +380,8 @@ def list_documents(needs_review: bool | None = None, limit: int = 100) -> list[s
     """
     sql = """
         SELECT id, filename, size_bytes, status, confidence, needs_review,
-               reviewed_at, created_at, updated_at
+               reviewed_at, error, error_kind, retry_count, next_attempt_at,
+               created_at, updated_at
         FROM documents
     """
     values: list = []
@@ -323,3 +427,40 @@ def get_document(id: str) -> sqlite3.Row | None:
             (id,),
         )
         return cursor.fetchone()
+
+
+def set_model_status(available: bool, message: str | None) -> None:
+    """Record the worker's latest check of whether the model is reachable."""
+    now = datetime.now(timezone.utc).isoformat()
+    with transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO worker_status (id, model_available, model_message, checked_at, heartbeat_at)
+            VALUES (1, ?, ?, ?, ?)
+            ON CONFLICT (id) DO UPDATE SET
+                model_available = excluded.model_available,
+                model_message = excluded.model_message,
+                checked_at = excluded.checked_at,
+                heartbeat_at = excluded.heartbeat_at
+            """,
+            (int(available), message, now, now),
+        )
+
+
+def heartbeat() -> None:
+    """The worker is alive. Lets the API tell "model down" from "no worker"."""
+    now = datetime.now(timezone.utc).isoformat()
+    with transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO worker_status (id, heartbeat_at) VALUES (1, ?)
+            ON CONFLICT (id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at
+            """,
+            (now,),
+        )
+
+
+def get_worker_status() -> sqlite3.Row | None:
+    """The worker's last report, or None if no worker has ever run."""
+    with transaction() as conn:
+        return conn.execute("SELECT * FROM worker_status WHERE id = 1").fetchone()

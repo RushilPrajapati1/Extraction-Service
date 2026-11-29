@@ -123,6 +123,13 @@ def pick(document_text: str) -> dict | None:
 
 
 class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        # The worker checks the model is installed before claiming work
+        # (llm_extract.check_model), so report the one it asks for.
+        if self.path.startswith("/api/tags"):
+            return self._json(200, {"models": [{"model": "mistral:latest", "name": "mistral:latest"}]})
+        return self._json(404, {"error": "not found"})
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"] or 0)) or b"{}")
 

@@ -10,6 +10,7 @@ what's in the database.
 import json
 import os
 import uuid
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Body
 from fastapi.middleware.cors import CORSMiddleware
@@ -44,6 +45,44 @@ def on_startup():
     # Creates the documents table if it doesn't already exist, so it's
     # ready before any request comes in.
     db.init_db()
+
+
+# The worker writes a heartbeat every 10s, even mid-document. Three missed
+# beats and we call it gone.
+WORKER_STALE_SECONDS = 30
+
+
+@app.get("/health")
+async def health():
+    """
+    Can the pipeline make progress right now?
+
+    The API can't see the model itself (it never talks to Ollama), so
+    this reports what the worker last observed. If the worker has stopped
+    heartbeating, its model report is stale too, so `model.available`
+    comes back null rather than a reassuring old `true`.
+    """
+    row = db.get_worker_status()
+    status = dict(row) if row else {}
+
+    heartbeat_at = status.get("heartbeat_at")
+    worker_alive = False
+    if heartbeat_at:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(heartbeat_at)).total_seconds()
+        worker_alive = age < WORKER_STALE_SECONDS
+
+    model_available = status.get("model_available")
+    return {
+        "api": "ok",
+        "worker": {"alive": worker_alive, "last_seen": heartbeat_at},
+        "model": {
+            "available": bool(model_available)
+            if worker_alive and model_available is not None
+            else None,
+            "message": status.get("model_message"),
+            "checked_at": status.get("checked_at"),
+        },
+    }
 
 
 @app.post("/ingest/", status_code=202)
@@ -146,7 +185,9 @@ async def retry_document(document_id: str):
             detail=f"Cannot retry a document with status '{document['status']}'",
         )
 
-    db.update_document_status(document_id, "uploaded")
+    # Also resets the automatic-retry budget: a person asking for a retry
+    # has presumably fixed whatever made the automatic ones give up.
+    db.requeue_document(document_id)
     return {"document_id": document_id, "status": "uploaded"}
 
 
